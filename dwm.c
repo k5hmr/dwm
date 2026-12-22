@@ -20,6 +20,7 @@
  *
  * To understand everything else, start reading main().
  */
+#include <X11/XKBlib.h>
 #include <X11/Xatom.h>
 #include <X11/Xlib.h>
 #include <X11/Xproto.h>
@@ -442,7 +443,7 @@ static int atab_regen_pending = 0;  /* 1 = regenerate all tagmaps on next event 
 static unsigned int atab_pending_tagmask = 0; /* tagmask to switch to after repaint */
 static Monitor *atab_pending_mon = NULL;      /* monitor for deferred switch */
 static Window atab_win  = 0;  /* the overlay window */
-static int atab_origidx = 0;  /* index of workspace we came from */
+static int atab_alloc_warned = 0; /* logged once on XCreatePixmap failure */
 /* Per-cell hit rects (in atab_win local coordinates) for mouse hit testing. */
 static int atab_cell_x[ATAB_MAX_WS];
 static int atab_cell_y[ATAB_MAX_WS];
@@ -812,12 +813,9 @@ void cleanup(void) {
     XDestroyWindow(dpy, atab_win);
     atab_win = 0;
   }
-  {
-    int _i;
-    for (_i = 0; _i < atab_count; _i++)
-      if (atab_ws[_i].thumbnail)
-        XFreePixmap(dpy, atab_ws[_i].thumbnail);
-  }
+  for (i = 0; (int)i < atab_count; i++)
+    if (atab_ws[i].thumbnail)
+      XFreePixmap(dpy, atab_ws[i].thumbnail);
   XDestroyWindow(dpy, wmcheckwin);
   drw_free(drw);
   XSync(dpy, False);
@@ -855,8 +853,8 @@ void clientmessage(XEvent *e) {
   if (!c)
     return;
   if (cme->message_type == netatom[NetWMState]) {
-    if (cme->data.l[1] == netatom[NetWMFullscreen] ||
-        cme->data.l[2] == netatom[NetWMFullscreen])
+    if ((Atom)cme->data.l[1] == netatom[NetWMFullscreen] ||
+        (Atom)cme->data.l[2] == netatom[NetWMFullscreen])
       setfullscreen(c, (cme->data.l[0] == 1 /* _NET_WM_STATE_ADD    */
                         || (cme->data.l[0] == 2 /* _NET_WM_STATE_TOGGLE */ &&
                             !c->isfullscreen)));
@@ -1324,13 +1322,16 @@ Atom getatomprop(Client *c, Atom prop) {
 }
 
 pid_t getstatusbarpid() {
-  char buf[32], *str = buf, *c;
+  char buf[256], *str = buf, *c;
   FILE *fp;
 
   if (statuspid > 0) {
     snprintf(buf, sizeof(buf), "/proc/%u/cmdline", statuspid);
     if ((fp = fopen(buf, "r"))) {
-      fgets(buf, sizeof(buf), fp);
+      if (!fgets(buf, sizeof(buf), fp)) {
+        fclose(fp);
+        return -1;
+      }
       while ((c = strchr(str, '/')))
         str = c + 1;
       fclose(fp);
@@ -1340,7 +1341,10 @@ pid_t getstatusbarpid() {
   }
   if (!(fp = popen("pidof -s " STATUSBAR, "r")))
     return -1;
-  fgets(buf, sizeof(buf), fp);
+  if (!fgets(buf, sizeof(buf), fp)) {
+    pclose(fp);
+    return -1;
+  }
   pclose(fp);
   return strtol(buf, NULL, 10);
 }
@@ -1381,13 +1385,12 @@ int gettextprop(Window w, Atom atom, char *text, unsigned int size) {
   if (!XGetTextProperty(dpy, w, &name, atom) || !name.nitems)
     return 0;
   if (name.encoding == XA_STRING) {
-    strncpy(text, (char *)name.value, size - 1);
+    snprintf(text, size, "%s", (char *)name.value);
   } else if (XmbTextPropertyToTextList(dpy, &name, &list, &n) >= Success &&
              n > 0 && *list) {
-    strncpy(text, *list, size - 1);
+    snprintf(text, size, "%s", *list);
     XFreeStringList(list);
   }
-  text[size - 1] = '\0';
   XFree(name.value);
   return 1;
 }
@@ -1486,7 +1489,7 @@ void keypress(XEvent *e) {
   XKeyEvent *ev;
 
   ev = &e->xkey;
-  keysym = XKeycodeToKeysym(dpy, (KeyCode)ev->keycode, 0);
+  keysym = XkbKeycodeToKeysym(dpy, (KeyCode)ev->keycode, 0, 0);
 
   /* intercept keys while alt-tab overlay is open */
   if (atab_active) {
@@ -2387,8 +2390,27 @@ void setfullscreen(Client *c, int fullscreen) {
     resizeclient(c, c->mon->mx, c->mon->my, c->mon->mw, c->mon->mh);
     XRaiseWindow(dpy, c->win);
   } else if (!fullscreen && c->isfullscreen) {
-    XChangeProperty(dpy, c->win, netatom[NetWMState], XA_ATOM, 32,
-                    PropModeReplace, (unsigned char *)0, 0);
+    Atom *states = NULL;
+    Atom real;
+    int di;
+    unsigned long n = 0, extra;
+    unsigned char *p = NULL;
+    unsigned long i, j;
+
+    if (XGetWindowProperty(dpy, c->win, netatom[NetWMState], 0L, 1024L, False,
+                           XA_ATOM, &real, &di, &n, &extra, &p) == Success && p) {
+      states = (Atom *)p;
+      j = 0;
+      for (i = 0; i < n; i++)
+        if (states[i] != netatom[NetWMFullscreen])
+          states[j++] = states[i];
+      XChangeProperty(dpy, c->win, netatom[NetWMState], XA_ATOM, 32,
+                      PropModeReplace, (unsigned char *)states, j);
+      XFree(p);
+    } else {
+      XChangeProperty(dpy, c->win, netatom[NetWMState], XA_ATOM, 32,
+                      PropModeReplace, (unsigned char *)0, 0);
+    }
     c->isfullscreen = 0;
     c->isfloating = c->oldstate;
     c->bw = c->oldbw;
@@ -3332,15 +3354,24 @@ pid_t getparentprocess(pid_t p) {
 
 #ifdef __linux__
   FILE *f;
-  char buf[256];
-  snprintf(buf, sizeof(buf) - 1, "/proc/%u/stat", (unsigned)p);
+  char buf[512];
+  char *end;
+  size_t n;
 
+  snprintf(buf, sizeof(buf), "/proc/%u/stat", (unsigned)p);
   if (!(f = fopen(buf, "r")))
     return 0;
-
-  fscanf(f, "%*u %*s %*c %u", &v);
+  n = fread(buf, 1, sizeof(buf) - 1, f);
   fclose(f);
-#endif /* __linux__*/
+  if (n == 0)
+    return 0;
+  buf[n] = '\0';
+  end = strrchr(buf, ')');
+  if (!end || !*(end + 1))
+    return 0;
+  /* after ')' comes " S PPID ..." — skip state char then read ppid */
+  sscanf(end + 2, "%*c %u", &v);
+#endif /* __linux__ */
 
 #ifdef __OpenBSD__
   int n;
@@ -3490,10 +3521,13 @@ void xinitvisual() {
 }
 
 void xrdb(const Arg *arg) {
-  loadxrdb();
   int i;
-  for (i = 0; i < LENGTH(colors); i++)
+
+  loadxrdb();
+  for (i = 0; i < LENGTH(colors); i++) {
+    free(scheme[i]);
     scheme[i] = drw_scm_create(drw, colors[i], alphas[i], 3);
+  }
   focus(NULL);
   arrange(NULL);
 }
@@ -3703,6 +3737,12 @@ scanworkspaces(void)
 	int added[LENGTH(tags)]; /* tracks which selmon tag indices were added */
 	int h;
 
+	for (i = 0; i < atab_count; i++) {
+		if (atab_ws[i].thumbnail) {
+			XFreePixmap(dpy, atab_ws[i].thumbnail);
+			atab_ws[i].thumbnail = 0;
+		}
+	}
 	atab_count = 0;
 	for (i = 0; i < (int)LENGTH(tags); i++) added[i] = 0;
 
@@ -3815,7 +3855,13 @@ captureworkspace(int idx)
 	/* Case 1: tagmap already has a screenshot for this tag — copy it */
 	if (tagidx >= 0 && tagidx < (int)LENGTH(tags) && m->tagmap[tagidx]) {
 		ws->thumbnail = XCreatePixmap(dpy, droot, tw, th, ddepth);
-		if (!ws->thumbnail) return;
+		if (!ws->thumbnail) {
+			if (!atab_alloc_warned) {
+				fprintf(stderr, "dwm: XCreatePixmap for alt-tab thumbnail returned 0 (server pool?)\n");
+				atab_alloc_warned = 1;
+			}
+			return;
+		}
 		gc = XCreateGC(dpy, ws->thumbnail, 0, NULL);
 		XCopyArea(dpy, m->tagmap[tagidx], ws->thumbnail, gc, 0, 0, tw, th, 0, 0);
 		XFreeGC(dpy, gc);
@@ -3845,7 +3891,14 @@ captureworkspace(int idx)
 
 		imlib_context_set_image(img);
 		ws->thumbnail = XCreatePixmap(dpy, droot, tw, th, ddepth);
-		if (!ws->thumbnail) { imlib_free_image(); return; }
+		if (!ws->thumbnail) {
+			if (!atab_alloc_warned) {
+				fprintf(stderr, "dwm: XCreatePixmap for alt-tab thumbnail returned 0 (server pool?)\n");
+				atab_alloc_warned = 1;
+			}
+			imlib_free_image();
+			return;
+		}
 
 		imlib_context_set_visual(dvis);
 		imlib_context_set_colormap(dcmap);
@@ -4315,7 +4368,14 @@ force_populate_tagmaps(void)
 				if (!img) continue;
 				imlib_context_set_image(img);
 				m->tagmap[i] = XCreatePixmap(dpy, droot, tw, th, ddepth);
-				if (!m->tagmap[i]) { imlib_free_image(); continue; }
+				if (!m->tagmap[i]) {
+					if (!atab_alloc_warned) {
+						fprintf(stderr, "dwm: XCreatePixmap for alt-tab thumbnail returned 0 (server pool?)\n");
+						atab_alloc_warned = 1;
+					}
+					imlib_free_image();
+					continue;
+				}
 				imlib_context_set_visual(dvis);
 				imlib_context_set_colormap(dcmap);
 				imlib_context_set_drawable(m->tagmap[i]);
@@ -4342,21 +4402,36 @@ atab_wait_for_release(int ms)
 {
 	char keys[32];
 	KeyCode kc_l, kc_r;
-	int elapsed;
+	struct timespec start, now;
+	struct timeval tv;
+	fd_set rfds;
+	int xfd;
+	long elapsed_ms;
 	int held;
 
 	kc_l = XKeysymToKeycode(dpy, XK_Alt_L);
 	kc_r = XKeysymToKeycode(dpy, XK_Alt_R);
+	xfd  = ConnectionNumber(dpy);
 
-	for (elapsed = 0; elapsed < ms; elapsed += 10) {
+	clock_gettime(CLOCK_MONOTONIC, &start);
+	for (;;) {
 		XQueryKeymap(dpy, keys);
 		held = 0;
 		if (kc_l && (keys[kc_l / 8] & (1 << (kc_l % 8)))) held = 1;
 		if (kc_r && (keys[kc_r / 8] & (1 << (kc_r % 8)))) held = 1;
 		if (!held) return 1;
-		usleep(10000);
+
+		clock_gettime(CLOCK_MONOTONIC, &now);
+		elapsed_ms = (now.tv_sec - start.tv_sec) * 1000L +
+		             (now.tv_nsec - start.tv_nsec) / 1000000L;
+		if (elapsed_ms >= ms) return 0;
+
+		tv.tv_sec  = 0;
+		tv.tv_usec = (ms - elapsed_ms) * 1000L;
+		FD_ZERO(&rfds);
+		FD_SET(xfd, &rfds);
+		select(xfd + 1, &rfds, NULL, NULL, &tv);
 	}
-	return 0;
 }
 
 /*
@@ -4380,94 +4455,60 @@ atab_quick_switch(int target)
 	atab_regen_pending = 1;
 }
 
-void
-alttab(const Arg *arg)
+static void
+atab_open(int target)
 {
 	int i;
-	int target;
 
-	scanworkspaces();
-	if (atab_count < 2) return;
-
-	target = 1 % atab_count;
-
-	/* If Alt is released within ALTTAB_RELEASE_MS, just switch to the
-	 * next workspace without flashing the overlay. */
-	if (atab_wait_for_release(ALTTAB_RELEASE_MS)) {
-		atab_quick_switch(target);
-		return;
-	}
-
-	/* Hide any existing overlay so it doesn't appear in screenshots */
 	if (atab_win) {
 		XUnmapWindow(dpy, atab_win);
 		XSync(dpy, False);
 	}
-
-	/* Populate any tags that have no screenshot yet */
 	force_populate_tagmaps();
-
-	atab_origidx = 0;
 	for (i = 0; i < atab_count; i++)
 		captureworkspace(i);
-
 	atab_sel    = target;
 	atab_active = 1;
-
 	drawaltpreview();
 	XMapRaised(dpy, atab_win);
 	XFlush(dpy);
 	XSetInputFocus(dpy, atab_win, RevertToPointerRoot, CurrentTime);
 	XGrabKeyboard(dpy, root, True, GrabModeAsync, GrabModeAsync, CurrentTime);
-	/* owner_events=True so ButtonPress/Motion on atab_win deliver via the
-	 * window's event mask; outside the window they are reported to root.
-	 * confine_to=None lets the pointer move freely across the desktop so
-	 * the user can click any other window to dismiss the overlay. */
+	/* confine_to=None lets the pointer move freely so the user can click
+	 * any other window to dismiss the overlay. */
 	XGrabPointer(dpy, root, True,
 	    ButtonPressMask | ButtonReleaseMask | PointerMotionMask,
 	    GrabModeAsync, GrabModeAsync, None, None, CurrentTime);
 }
 
 void
-alttabprev(const Arg *arg)
+alttab(const Arg *arg)
 {
-	int i;
 	int target;
 
 	scanworkspaces();
 	if (atab_count < 2) return;
-
-	target = atab_count - 1;
-
+	target = 1 % atab_count;
 	if (atab_wait_for_release(ALTTAB_RELEASE_MS)) {
 		atab_quick_switch(target);
 		return;
 	}
+	atab_open(target);
+}
 
-	/* Hide any existing overlay so it doesn't appear in screenshots */
-	if (atab_win) {
-		XUnmapWindow(dpy, atab_win);
-		XSync(dpy, False);
+void
+alttabprev(const Arg *arg)
+{
+	int target;
+
+	scanworkspaces();
+	if (atab_count < 2) return;
+	target = atab_count - 1;
+	if (atab_wait_for_release(ALTTAB_RELEASE_MS)) {
+		atab_quick_switch(target);
+		return;
 	}
-
-	/* Populate any tags that have no screenshot yet */
-	force_populate_tagmaps();
-
-	atab_origidx = 0;
-	for (i = 0; i < atab_count; i++)
-		captureworkspace(i);
-
-	atab_sel    = target;
-	atab_active = 1;
-
-	drawaltpreview();
-	XMapRaised(dpy, atab_win);
-	XFlush(dpy);
-	XSetInputFocus(dpy, atab_win, RevertToPointerRoot, CurrentTime);
-	XGrabKeyboard(dpy, root, True, GrabModeAsync, GrabModeAsync, CurrentTime);
-	XGrabPointer(dpy, root, True,
-	    ButtonPressMask | ButtonReleaseMask | PointerMotionMask,
-	    GrabModeAsync, GrabModeAsync, None, None, CurrentTime);
+	atab_open(target);
 }
 
 /*
@@ -4524,7 +4565,14 @@ regen_all_tagmaps(void)
 
 			imlib_context_set_image(img);
 			m->tagmap[i] = XCreatePixmap(dpy, droot, tw, th, ddepth);
-			if (!m->tagmap[i]) { imlib_free_image(); continue; }
+			if (!m->tagmap[i]) {
+				if (!atab_alloc_warned) {
+					fprintf(stderr, "dwm: XCreatePixmap for alt-tab thumbnail returned 0 (server pool?)\n");
+					atab_alloc_warned = 1;
+				}
+				imlib_free_image();
+				continue;
+			}
 			imlib_context_set_visual(dvis);
 			imlib_context_set_colormap(dcmap);
 			imlib_context_set_drawable(m->tagmap[i]);
@@ -4553,24 +4601,20 @@ alttabend(int commit)
 	 * both the source and destination tag previews.
 	 */
 	if (atab_win) {
-		/* Set opacity to 0 to kill compositor fade animation */
-		{
-			Atom opacity_atom = XInternAtom(dpy, "_NET_WM_WINDOW_OPACITY", False);
-			unsigned long opacity = 0;  /* 0 = fully transparent */
-			XChangeProperty(dpy, atab_win, opacity_atom, XA_CARDINAL, 32,
-			                PropModeReplace, (unsigned char *)&opacity, 1);
-			XSync(dpy, False);
-			usleep(16000);  /* 16ms (~1 frame) — compositor applies opacity */
-			XSync(dpy, False);
-		}
+		Atom opacity_atom;
+		unsigned long opacity;
+
+		opacity_atom = XInternAtom(dpy, "_NET_WM_WINDOW_OPACITY", False);
+		opacity = 0;
+		XChangeProperty(dpy, atab_win, opacity_atom, XA_CARDINAL, 32,
+		                PropModeReplace, (unsigned char *)&opacity, 1);
+		XSync(dpy, False);
+		usleep(16000);  /* 16ms (~1 frame) — compositor applies opacity */
 		XUnmapWindow(dpy, atab_win);
 		XSync(dpy, False);
-		usleep(32000);   /* 32ms (~2 frames) after unmap */
-		XSync(dpy, False);
+		usleep(32000);  /* 32ms (~2 frames) after unmap — destination screenshot clean */
 		XDestroyWindow(dpy, atab_win);
 		atab_win = 0;
-		XSync(dpy, False);
-		usleep(32000);   /* 32ms (~2 frames) after destroy */
 		XSync(dpy, False);
 	}
 
@@ -4581,12 +4625,6 @@ alttabend(int commit)
 		ws = &atab_ws[atab_sel];
 		atab_pending_mon     = ws->mon;
 		atab_pending_tagmask = ws->tagmask;
-	} else if (!commit && atab_count > 0) {
-		ws = &atab_ws[atab_origidx];
-		if (selmon->tagset[selmon->seltags] != ws->tagmask) {
-			atab_pending_mon     = ws->mon;
-			atab_pending_tagmask = ws->tagmask;
-		}
 	}
 	/* Only set regen now if there's no pending switch.
 	 * If there is a pending switch, run() will set regen after view() fires. */
