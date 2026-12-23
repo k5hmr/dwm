@@ -157,6 +157,7 @@ struct Client {
   unsigned int tags;
   int isfixed, isfloating, isurgent, neverfocus, oldstate, isfullscreen,
       isterminal, noswallow, isglued, glue_rescaled;
+  int hidsel; /* hidden client, shown only for as long as it is selected */
   /* Qt rescale nudge: for isglued clients, Qt ignores the tile-size
      configure sent during manage() because it's still initializing.
      We re-issue a perturbed resize every second until Qt's user_size
@@ -212,7 +213,6 @@ struct Monitor {
   unsigned int tagset[2];
   int showbar;
   int topbar;
-  int hidsel;
   Client *clients;
   Client *sel;
   Client *stack;
@@ -369,7 +369,7 @@ static void alttab(const Arg *arg);
 static void alttabprev(const Arg *arg);
 static void alttabend(int commit);
 static void keyrelease(XEvent *e);
-static void scanworkspaces(void);
+static int scanworkspaces(void);
 static void captureworkspace(int idx);
 static void regen_all_tagmaps(void);
 static void drawaltpreview(void);
@@ -435,6 +435,7 @@ static xcb_connection_t *xcon;
 
 /* alt-tab preview state */
 #define ATAB_MAX_WS 90  /* 9 tags * 10 monitors */
+#define ATAB_MODS (ALTTAB_MOD | ALTTABPREV_MOD) /* held to keep it open */
 static Workspace atab_ws[ATAB_MAX_WS];
 static int atab_count   = 0;  /* number of non-empty workspaces found */
 static int atab_sel     = 0;  /* currently highlighted index */
@@ -793,6 +794,8 @@ void cleanup(void) {
   Monitor *m;
   size_t i;
 
+  if (atab_active)
+    alttabend(0); /* refocuses, so do it while there still are monitors */
   view(&a);
   selmon->lt[selmon->sellt] = &foo;
   for (m = mons; m; m = m->next)
@@ -807,8 +810,6 @@ void cleanup(void) {
     free(scheme[i]);
   free(scheme);
   /* alt-tab cleanup */
-  if (atab_active)
-    alttabend(0);
   if (atab_win) {
     XDestroyWindow(dpy, atab_win);
     atab_win = 0;
@@ -889,6 +890,9 @@ void configurenotify(XEvent *e) {
 
   /* TODO: updategeom handling sucks, needs to be simplified */
   if (ev->window == root) {
+    /* atab_ws[] points at monitors that updategeom() may free */
+    if (atab_active)
+      alttabend(0);
     dirty = (sw != ev->width || sh != ev->height);
     sw = ev->width;
     sh = ev->height;
@@ -1199,19 +1203,20 @@ void expose(XEvent *e) {
 }
 
 void focus(Client *c) {
+  Client *t;
+
   if (!c || !ISVISIBLE(c))
     for (c = selmon->stack; c && (!ISVISIBLE(c) || HIDDEN(c)); c = c->snext)
       ;
-  if (selmon->sel && selmon->sel != c) {
+  if (selmon->sel && selmon->sel != c)
     unfocus(selmon->sel, 0);
-
-    if (selmon->hidsel) {
-      hidewin(selmon->sel);
+  for (t = selmon->clients; t; t = t->next)
+    if (t->hidsel && t != c) {
+      t->hidsel = 0;
+      hidewin(t);
       if (c)
         arrange(c->mon);
-      selmon->hidsel = 0;
     }
-  }
   if (c) {
     if (c->mon != selmon)
       selmon = c->mon;
@@ -1301,7 +1306,7 @@ void focusstack(int inc, int hid) {
     restack(selmon);
     if (HIDDEN(c)) {
       showwin(c);
-      c->mon->hidsel = 1;
+      c->hidsel = 1;
     }
   }
 }
@@ -1880,7 +1885,8 @@ void movemouse(const Arg *arg) {
 }
 
 unsigned int nexttag(void) {
-  unsigned int seltag = selmon->tagset[selmon->seltags];
+  /* TAGMASK drops scratchtag, which is in the tagset while it is shown */
+  unsigned int seltag = selmon->tagset[selmon->seltags] & TAGMASK;
   return seltag == (1 << (LENGTH(tags) - 1)) ? 1 : seltag << 1;
 }
 
@@ -1898,7 +1904,7 @@ void pop(Client *c) {
 }
 
 unsigned int prevtag(void) {
-  unsigned int seltag = selmon->tagset[selmon->seltags];
+  unsigned int seltag = selmon->tagset[selmon->seltags] & TAGMASK;
   return seltag == 1 ? (1 << (LENGTH(tags) - 1)) : seltag >> 1;
 }
 
@@ -1944,7 +1950,7 @@ void quit(const Arg *arg) {
   Client *c;
   for (m = mons; m; m = m->next) {
     if (m) {
-      for (c = m->stack; c; c = c->next)
+      for (c = m->clients; c; c = c->next)
         if (c && HIDDEN(c))
           showwin(c);
     }
@@ -2556,15 +2562,15 @@ void seturgent(Client *c, int urg) {
 }
 
 void show(const Arg *arg) {
-  if (selmon->hidsel)
-    selmon->hidsel = 0;
+  if (selmon->sel)
+    selmon->sel->hidsel = 0;
   showwin(selmon->sel);
 }
 
 void showall(const Arg *arg) {
   Client *c = NULL;
-  selmon->hidsel = 0;
   for (c = selmon->clients; c; c = c->next) {
+    c->hidsel = 0;
     if (ISVISIBLE(c))
       showwin(c);
   }
@@ -2769,7 +2775,7 @@ void toggleview(const Arg *arg) {
       selmon->tagset[selmon->seltags] ^ (arg->ui & TAGMASK);
   int i;
 
-  if (newtagset) {
+  if (newtagset & TAGMASK) { /* scratchtag alone is not a view */
     switchtag();
     selmon->tagset[selmon->seltags] = newtagset;
 
@@ -3727,13 +3733,18 @@ try_add_ws(Monitor *m, int tagidx, int *n, unsigned int curtag)
 	return 1;
 }
 
-void
+/*
+ * Fill atab_ws[] and return the slot alt-tab should go to first: the most
+ * recently used workspace other than the current one.  There may be no such
+ * slot, in which case the result equals atab_count.
+ */
+int
 scanworkspaces(void)
 {
 	Monitor *m;
 	int i, n = 0;
 	unsigned int curtag, seltag;
-	int cnt, tidx;
+	int first;
 	int added[LENGTH(tags)]; /* tracks which selmon tag indices were added */
 	int h;
 
@@ -3746,21 +3757,14 @@ scanworkspaces(void)
 	atab_count = 0;
 	for (i = 0; i < (int)LENGTH(tags); i++) added[i] = 0;
 
-	/* Slot 0: selmon's current (visible) tag. */
-	curtag = selmon->tagset[selmon->seltags];
-	cnt = 0;
-	tidx = 0;
-	{
-		Client *c;
-		for (c = selmon->clients; c; c = c->next)
-			if (c->tags & curtag) cnt++;
-	}
+	/* Slot 0: selmon's current (visible) tag.  Left out when it has no
+	 * clients, or when several tags are in view: those are listed one by
+	 * one below like any other. */
+	curtag = selmon->tagset[selmon->seltags] & TAGMASK;
 	for (i = 0; i < (int)LENGTH(tags); i++)
-		if ((1u << i) == curtag) { tidx = i; break; }
-	if (cnt > 0 && n < ATAB_MAX_WS) {
-		atab_ws[n++] = (Workspace){selmon, curtag, tidx, cnt, 0, 0, 0};
-		added[tidx] = 1;
-	}
+		if ((1u << i) == curtag)
+			added[i] = try_add_ws(selmon, i, &n, 0);
+	first = n;
 
 	/*
 	 * Remaining selmon tags in MRU order (most-recently-left first),
@@ -3789,7 +3793,7 @@ scanworkspaces(void)
 		int madded[LENGTH(tags)];
 		if (m == selmon) continue;
 		for (i = 0; i < (int)LENGTH(tags); i++) madded[i] = 0;
-		curtag = m->tagset[m->seltags];
+		curtag = m->tagset[m->seltags] & TAGMASK;
 		/* Current tag on this monitor first. */
 		for (i = 0; i < (int)LENGTH(tags) && n < ATAB_MAX_WS; i++) {
 			if ((1u << i) == curtag) {
@@ -3817,6 +3821,7 @@ scanworkspaces(void)
 	}
 
 	atab_count = n;
+	return first;
 }
 
 /*
@@ -3871,7 +3876,7 @@ captureworkspace(int idx)
 	}
 
 	/* Case 2: tag is currently visible on its monitor — live capture */
-	if (m->tagset[m->seltags] == ws->tagmask) {
+	if ((m->tagset[m->seltags] & TAGMASK) == ws->tagmask) {
 		Imlib_Image img;
 
 		XSetErrorHandler(xerrordummy);
@@ -4350,7 +4355,7 @@ force_populate_tagmaps(void)
 			if (!(occ & mask)) continue;       /* no clients here */
 			if (m->tagmap[i])   continue;       /* already have a screenshot */
 
-			if (m->tagset[m->seltags] == mask) {
+			if ((m->tagset[m->seltags] & TAGMASK) == mask) {
 				/* Tag is already visible — live capture */
 				Imlib_Image img;
 				int tw = m->mw / scalepreview;
@@ -4392,7 +4397,7 @@ force_populate_tagmaps(void)
 
 /*
  * Poll the keyboard for up to `ms` milliseconds.  Returns 1 as soon as
- * the Alt modifier is no longer held, 0 if the timeout elapses with Alt
+ * no alt-tab modifier is held any more, 0 if the timeout elapses with one
  * still held.  Used to implement the hold-to-show-overlay behavior: a
  * quick Alt+Tab tap should just switch workspaces without flashing the
  * overlay on screen.
@@ -4400,26 +4405,21 @@ force_populate_tagmaps(void)
 static int
 atab_wait_for_release(int ms)
 {
-	char keys[32];
-	KeyCode kc_l, kc_r;
 	struct timespec start, now;
 	struct timeval tv;
 	fd_set rfds;
-	int xfd;
+	Window dw;
+	unsigned int mask;
+	int di, xfd;
 	long elapsed_ms;
-	int held;
 
-	kc_l = XKeysymToKeycode(dpy, XK_Alt_L);
-	kc_r = XKeysymToKeycode(dpy, XK_Alt_R);
 	xfd  = ConnectionNumber(dpy);
 
 	clock_gettime(CLOCK_MONOTONIC, &start);
 	for (;;) {
-		XQueryKeymap(dpy, keys);
-		held = 0;
-		if (kc_l && (keys[kc_l / 8] & (1 << (kc_l % 8)))) held = 1;
-		if (kc_r && (keys[kc_r / 8] & (1 << (kc_r % 8)))) held = 1;
-		if (!held) return 1;
+		mask = 0;
+		XQueryPointer(dpy, root, &dw, &dw, &di, &di, &di, &di, &mask);
+		if (!(mask & ATAB_MODS)) return 1;
 
 		clock_gettime(CLOCK_MONOTONIC, &now);
 		elapsed_ms = (now.tv_sec - start.tv_sec) * 1000L +
@@ -4458,8 +4458,18 @@ atab_quick_switch(int target)
 static void
 atab_open(int target)
 {
+	XEvent ev;
 	int i;
 
+	/* Grab before the slow captures: once Tab is up, a release of the
+	 * modifier goes to the focused client unless we hold the keyboard, and
+	 * the overlay would stay open.  Then look again in case it just was. */
+	if (XGrabKeyboard(dpy, root, True, GrabModeAsync, GrabModeAsync,
+	    CurrentTime) != GrabSuccess || atab_wait_for_release(0)) {
+		XUngrabKeyboard(dpy, CurrentTime);
+		atab_quick_switch(target);
+		return;
+	}
 	if (atab_win) {
 		XUnmapWindow(dpy, atab_win);
 		XSync(dpy, False);
@@ -4473,12 +4483,16 @@ atab_open(int target)
 	XMapRaised(dpy, atab_win);
 	XFlush(dpy);
 	XSetInputFocus(dpy, atab_win, RevertToPointerRoot, CurrentTime);
-	XGrabKeyboard(dpy, root, True, GrabModeAsync, GrabModeAsync, CurrentTime);
 	/* confine_to=None lets the pointer move freely so the user can click
 	 * any other window to dismiss the overlay. */
 	XGrabPointer(dpy, root, True,
 	    ButtonPressMask | ButtonReleaseMask | PointerMotionMask,
 	    GrabModeAsync, GrabModeAsync, None, None, CurrentTime);
+	/* The pointer grab sends root an EnterNotify, which would select the
+	 * monitor under the pointer. */
+	XSync(dpy, False);
+	while (XCheckMaskEvent(dpy, EnterWindowMask, &ev))
+		;
 }
 
 void
@@ -4486,9 +4500,8 @@ alttab(const Arg *arg)
 {
 	int target;
 
-	scanworkspaces();
-	if (atab_count < 2) return;
-	target = 1 % atab_count;
+	target = scanworkspaces();
+	if (target >= atab_count) return;
 	if (atab_wait_for_release(ALTTAB_RELEASE_MS)) {
 		atab_quick_switch(target);
 		return;
@@ -4501,8 +4514,7 @@ alttabprev(const Arg *arg)
 {
 	int target;
 
-	scanworkspaces();
-	if (atab_count < 2) return;
+	if (scanworkspaces() >= atab_count) return;
 	target = atab_count - 1;
 	if (atab_wait_for_release(ALTTAB_RELEASE_MS)) {
 		atab_quick_switch(target);
@@ -4588,6 +4600,7 @@ void
 alttabend(int commit)
 {
 	Workspace *ws;
+	XEvent ev;
 
 	atab_active = 0;
 	XUngrabKeyboard(dpy, CurrentTime);
@@ -4630,6 +4643,15 @@ alttabend(int commit)
 	 * If there is a pending switch, run() will set regen after view() fires. */
 	if (!atab_pending_tagmask)
 		atab_regen_pending = 1;
+
+	/* Cancelled: hand the input focus back to the selected client, and drop
+	 * the EnterNotify from unmapping the overlay so that the client under
+	 * the pointer does not take it. */
+	if (!commit) {
+		focus(NULL);
+		while (XCheckMaskEvent(dpy, EnterWindowMask, &ev))
+			;
+	}
 }
 
 void
@@ -4657,10 +4679,10 @@ keyrelease(XEvent *e)
 		}
 	}
 
-	/* Only commit when the modifier (Alt/Super) is actually released.
-	 * Other key releases while the overlay is open are ignored. */
-	if (keysym == XK_Alt_L || keysym == XK_Alt_R ||
-	    keysym == XK_Super_L || keysym == XK_Super_R) {
+	/* Only commit once no alt-tab modifier is held any more.  Other key
+	 * releases while the overlay is open are ignored.  ev->state predates
+	 * the release, so take the released key out of it; asking the server
+	 * instead would run ahead of key presses still in the queue. */
+	if (!(ev->state & ~XkbKeysymToModifiers(dpy, keysym) & ATAB_MODS))
 		alttabend(1);
-	}
 }
